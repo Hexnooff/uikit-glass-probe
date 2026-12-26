@@ -66,6 +66,7 @@ static NSString *Probe(void) {
 
 #import <PhotosUI/PhotosUI.h>
 #import <QuartzCore/QuartzCore.h>
+#import <math.h>
 #import <objc/runtime.h>
 
 // Generic host contract: a named UITableViewCell subclass with optional presentation hints.
@@ -74,7 +75,6 @@ static NSString *Probe(void) {
 @property(nonatomic, readonly) NSDictionary *message;
 @property(nonatomic, readonly) UIView *contentLabel;
 @property(nonatomic, readonly) UIView *avatarContainer;
-@property(nonatomic, readonly) UIView *messageContainer;
 @property(nonatomic, readonly) UIView *usernameContainer;
 @end
 @interface TKPaint : NSObject
@@ -85,8 +85,7 @@ static NSString *Probe(void) {
 @property(nonatomic, weak) UITableView *table;
 @property(nonatomic, weak) UIView *portrait;
 @property(nonatomic) CGFloat opacity;
-@property(nonatomic, weak) UIView *shifted;
-@property(nonatomic) CGAffineTransform offset;
+@property(nonatomic, strong) CALayer *bubble;
 @end
 @implementation TKPaint
 @end
@@ -137,16 +136,13 @@ static void RestoreDetails(TKPaint *p) {
     if (p.portrait && p.portrait.alpha == 0)
         p.portrait.alpha = p.opacity;
     p.portrait = nil;
-    if (p.shifted && CGAffineTransformEqualToTransform(p.shifted.transform, p.offset))
-        p.shifted.transform = CGAffineTransformIdentity;
-    p.shifted = nil;
 }
 static void ClearRow(UITableViewCell *cell) {
     TKPaint *p = objc_getAssociatedObject(cell, &CellKey);
     if (!p)
         return;
     RestoreDetails(p);
-    [p.shape removeFromSuperview];
+    [p.bubble removeFromSuperlayer];
     cell.backgroundColor = p.base;
     cell.contentView.backgroundColor = p.fill;
     objc_setAssociatedObject(cell, &CellKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -180,12 +176,16 @@ static void PaintTable(UITableView *table) {
     [tables addObject:table];
     table.backgroundView = v;
 }
+static BOOL ValidBubble(CGFloat width, CGFloat height, CGFloat left, CGFloat right) {
+    return isfinite(width) && isfinite(height) && isfinite(left) && isfinite(right) &&
+           width >= 160 && height >= 12 && left >= 0 && right <= width && right > left;
+}
 static void PaintRow(UITableViewCell<TKPresentation> *cell) {
     if (![theme[@"active"] boolValue] || !cell.window || ![cell isKindOfClass:target])
         return;
     UIView *host = cell.contentView;
     CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
-    if (w < 160 || h < 12) {
+    if (!ValidBubble(w, h, 0, w)) {
         ClearRow(cell);
         return;
     }
@@ -204,10 +204,9 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         p = [TKPaint new];
         p.base = cell.backgroundColor;
         p.fill = host.backgroundColor;
-        p.shape = [UIView new];
-        p.shape.userInteractionEnabled = NO;
-        p.shape.accessibilityElementsHidden = YES;
-        [host insertSubview:p.shape atIndex:0];
+        // Host layout owns the complete subview list, including on subsequent passes.
+        // A delegate-free layer has no UIView frame for that layout to reposition.
+        p.bubble = [CALayer layer];
         objc_setAssociatedObject(cell, &CellKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [rows addObject:cell];
     }
@@ -216,7 +215,7 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         cell.backgroundColor = UIColor.clearColor;
     if (![host.backgroundColor isEqual:UIColor.clearColor])
         host.backgroundColor = UIColor.clearColor;
-    UIView *shape = p.shape;
+    CALayer *shape = p.bubble;
     RestoreDetails(p);
     NSDictionary *model = [cell respondsToSelector:@selector(message)] ? cell.message : nil;
     if (![model isKindOfClass:NSDictionary.class])
@@ -230,16 +229,16 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         p.opacity = portrait.alpha;
         portrait.alpha = 0;
     }
-    shape.hidden = ![theme[@"bubbles"] boolValue];
-    if (shape.hidden)
+    if (![theme[@"bubbles"] boolValue]) {
+        [shape removeFromSuperlayer];
         return;
+    }
     id side = model[@"tkOutgoing"] ?: model[@"isMe"] ?: model[@"isOutgoing"] ?: model[@"isCurrentUser"];
     BOOL out = [side isKindOfClass:NSNumber.class] && [side boolValue];
     BOOL light = [theme[@"light"] boolValue];
     BOOL purple = [theme[@"wall"] isEqual:@"plum"];
     UIColor *color =
         RGB(out ? (light ? 0xD4F7C2 : (purple ? 0x694293 : 0x255B81)) : (light ? 0xFFFFFF : 0x222B36));
-    shape.backgroundColor = [color colorWithAlphaComponent:0.97];
     UIView *label = [cell respondsToSelector:@selector(contentLabel)] ? cell.contentLabel : nil;
     UIView *name = [cell respondsToSelector:@selector(usernameContainer)] ? cell.usernameContainer : nil;
     CGFloat left = 9, right = w - 10;
@@ -248,7 +247,7 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         if (CGRectGetMinX(text) > 34 && CGRectGetMinX(text) < w / 3)
             left = CGRectGetMinX(text) - 9;
         // Tighten only a simple single-line cell. Rich content keeps its full width.
-        if ((!out || compact) && !Visible(name) && h < 43 && text.size.height > 10 &&
+        if (!out && !Visible(name) && h < 43 && text.size.height > 10 &&
             h - text.size.height < 17) {
             CGSize size = [label sizeThatFits:CGSizeMake(text.size.width, CGFLOAT_MAX)];
             if (size.width > 4 && size.height <= text.size.height + 2)
@@ -259,26 +258,25 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
                                                                           toView:host]) +
                                      3));
     }
-    // Translate a whole container, never an individual label in a rich row.
-    // Keep the original width for multiline, attachment and interactive rows.
-    UIView *body = [cell respondsToSelector:@selector(messageContainer)] ? cell.messageContainer : nil;
-    BOOL movable = compact && body && body != host && [body isDescendantOfView:host] &&
-                   CGAffineTransformIsIdentity(body.transform) && [label isDescendantOfView:body] &&
-                   (!Visible(name) || [name isDescendantOfView:body]);
-    if (movable && ((!out && left > 10) || (out && right < w - 10))) {
-        CGFloat dx = out ? w - 6 - right : 9 - left;
-        p.shifted = body;
-        p.offset = CGAffineTransformMakeTranslation(dx, 0);
-        body.transform = p.offset;
-        left += dx;
-        right += dx;
-    }
     if (out)
         right = w - 5;
-    shape.frame = CGRectMake(left, 1, right - left, h - 2);
-    shape.layer.cornerRadius = MIN(16, (h - 2) * 0.44);
-    shape.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
-                                (out ? kCALayerMinXMaxYCorner : kCALayerMaxXMaxYCorner);
+    if (!ValidBubble(w, h, left, right)) {
+        ClearRow(cell);
+        return;
+    }
+    [CATransaction begin];
+    @try {
+        [CATransaction setDisableActions:YES];
+        if (shape.superlayer != host.layer)
+            [host.layer insertSublayer:shape atIndex:0];
+        shape.backgroundColor = [color colorWithAlphaComponent:0.97].CGColor;
+        shape.frame = CGRectMake(left, 1, right - left, h - 2);
+        shape.cornerRadius = MIN(16, (h - 2) * 0.44);
+        shape.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                              (out ? kCALayerMinXMaxYCorner : kCALayerMaxXMinYCorner);
+    } @finally {
+        [CATransaction commit];
+    }
 }
 static void RefreshTables(void) {
     for (UITableView *t in tables.allObjects)
