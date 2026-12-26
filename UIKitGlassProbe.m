@@ -74,6 +74,7 @@ static NSString *Probe(void) {
 @property(nonatomic, readonly) NSDictionary *message;
 @property(nonatomic, readonly) UIView *contentLabel;
 @property(nonatomic, readonly) UIView *avatarContainer;
+@property(nonatomic, readonly) UIView *messageContainer;
 @property(nonatomic, readonly) UIView *usernameContainer;
 @end
 @interface TKPaint : NSObject
@@ -82,6 +83,10 @@ static NSString *Probe(void) {
 @property(nonatomic, strong) UIColor *base;
 @property(nonatomic, strong) UIView *backdrop;
 @property(nonatomic, weak) UITableView *table;
+@property(nonatomic, weak) UIView *portrait;
+@property(nonatomic) CGFloat opacity;
+@property(nonatomic, weak) UIView *shifted;
+@property(nonatomic) CGAffineTransform offset;
 @end
 @implementation TKPaint
 @end
@@ -126,10 +131,21 @@ static void ClearTable(UITableView *table) {
         table.backgroundView = p.backdrop;
     objc_setAssociatedObject(table, &TableKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
+// Restore only values still owned by this decoration. A reused cell can represent
+// a different author or a different kind of conversation on its next layout.
+static void RestoreDetails(TKPaint *p) {
+    if (p.portrait && p.portrait.alpha == 0)
+        p.portrait.alpha = p.opacity;
+    p.portrait = nil;
+    if (p.shifted && CGAffineTransformEqualToTransform(p.shifted.transform, p.offset))
+        p.shifted.transform = CGAffineTransformIdentity;
+    p.shifted = nil;
+}
 static void ClearRow(UITableViewCell *cell) {
     TKPaint *p = objc_getAssociatedObject(cell, &CellKey);
     if (!p)
         return;
+    RestoreDetails(p);
     [p.shape removeFromSuperview];
     cell.backgroundColor = p.base;
     cell.contentView.backgroundColor = p.fill;
@@ -169,8 +185,10 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         return;
     UIView *host = cell.contentView;
     CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
-    if (w < 160 || h < 12)
+    if (w < 160 || h < 12) {
+        ClearRow(cell);
         return;
+    }
     TKPaint *p = objc_getAssociatedObject(cell, &CellKey);
     UITableView *table = p.table;
     if (!table || ![cell isDescendantOfView:table]) {
@@ -199,13 +217,23 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
     if (![host.backgroundColor isEqual:UIColor.clearColor])
         host.backgroundColor = UIColor.clearColor;
     UIView *shape = p.shape;
-    shape.hidden = ![theme[@"bubbles"] boolValue];
-    if (shape.hidden)
-        return;
+    RestoreDetails(p);
     NSDictionary *model = [cell respondsToSelector:@selector(message)] ? cell.message : nil;
     if (![model isKindOfClass:NSDictionary.class])
         model = nil;
-    id side = model[@"isMe"] ?: model[@"isOutgoing"] ?: model[@"isCurrentUser"];
+    BOOL direct = [model[@"tkDirect"] isEqual:@YES];
+    BOOL compact = direct && ![theme[@"showPortraits"] boolValue];
+    UIView *portrait = [cell respondsToSelector:@selector(avatarContainer)] ? cell.avatarContainer : nil;
+    if (compact && portrait && portrait != host && [portrait isDescendantOfView:host] &&
+        portrait.alpha > 0) {
+        p.portrait = portrait;
+        p.opacity = portrait.alpha;
+        portrait.alpha = 0;
+    }
+    shape.hidden = ![theme[@"bubbles"] boolValue];
+    if (shape.hidden)
+        return;
+    id side = model[@"tkOutgoing"] ?: model[@"isMe"] ?: model[@"isOutgoing"] ?: model[@"isCurrentUser"];
     BOOL out = [side isKindOfClass:NSNumber.class] && [side boolValue];
     BOOL light = [theme[@"light"] boolValue];
     BOOL purple = [theme[@"wall"] isEqual:@"plum"];
@@ -220,7 +248,8 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         if (CGRectGetMinX(text) > 34 && CGRectGetMinX(text) < w / 3)
             left = CGRectGetMinX(text) - 9;
         // Tighten only a simple single-line cell. Rich content keeps its full width.
-        if (!out && !Visible(name) && h < 43 && text.size.height > 10 && h - text.size.height < 17) {
+        if ((!out || compact) && !Visible(name) && h < 43 && text.size.height > 10 &&
+            h - text.size.height < 17) {
             CGSize size = [label sizeThatFits:CGSizeMake(text.size.width, CGFLOAT_MAX)];
             if (size.width > 4 && size.height <= text.size.height + 2)
                 right = MIN(right, MAX(left + 45, text.origin.x + size.width + 16));
@@ -229,6 +258,20 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         left = MAX(9, MIN(w / 5, CGRectGetMaxX([cell.avatarContainer convertRect:cell.avatarContainer.bounds
                                                                           toView:host]) +
                                      3));
+    }
+    // Translate a whole container, never an individual label in a rich row.
+    // Keep the original width for multiline, attachment and interactive rows.
+    UIView *body = [cell respondsToSelector:@selector(messageContainer)] ? cell.messageContainer : nil;
+    BOOL movable = compact && body && body != host && [body isDescendantOfView:host] &&
+                   CGAffineTransformIsIdentity(body.transform) && [label isDescendantOfView:body] &&
+                   (!Visible(name) || [name isDescendantOfView:body]);
+    if (movable && ((!out && left > 10) || (out && right < w - 10))) {
+        CGFloat dx = out ? w - 6 - right : 9 - left;
+        p.shifted = body;
+        p.offset = CGAffineTransformMakeTranslation(dx, 0);
+        body.transform = p.offset;
+        left += dx;
+        right += dx;
     }
     if (out)
         right = w - 5;
