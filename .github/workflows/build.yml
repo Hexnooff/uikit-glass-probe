@@ -24,7 +24,7 @@ jobs:
           test "${sdk%%.*}" -ge 26
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.1 \
             -dynamiclib -fobjc-arc -fblocks -Wall -Werror \
-            -install_name @rpath/UIKitGlassProbe.dylib -framework UIKit -framework Foundation \
+            -install_name @rpath/UIKitGlassProbe.dylib -framework UIKit -framework Foundation -framework CoreGraphics \
             UIKitGlassProbe.m -o UIKitGlassProbe.dylib
           xcrun vtool -show-build UIKitGlassProbe.dylib
           xcrun otool -L UIKitGlassProbe.dylib
