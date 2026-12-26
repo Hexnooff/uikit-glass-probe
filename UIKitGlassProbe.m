@@ -81,6 +81,7 @@ static NSString *Probe(void) {
 @property(nonatomic, readonly) NSArray *accessoryViews;
 @property(nonatomic, readonly) UIView *avatarContainer;
 @property(nonatomic, readonly) UIView *usernameContainer;
+@property(nonatomic, readonly) UIView *timestampLabel;
 @end
 @interface TKPaint : NSObject
 @property(nonatomic, strong) UIView *shape;
@@ -195,12 +196,35 @@ static BOOL FitRow(CGFloat w, CGFloat ink, BOOL outgoing, BOOL reserve, BOOL med
     if (!isfinite(w) || !isfinite(ink) || w < 160 || ink < 1)
         return 0;
     CGFloat minX = reserve ? 54 : 10;
-    CGFloat pad = media ? 2 : 10;
+    CGFloat pad = media ? 2 : 13;
     *width = ceil(ink) + 2 * pad;
     if (*width > w - minX - 10)
         return 0;
     *x = outgoing ? w - 10 - *width : minX;
     return 1;
+}
+// Concentric corner radius: outer bubble radius minus inset distance between border and media.
+static CGFloat ConcentricRadius(CGFloat outer, CGFloat dist) {
+    if (!isfinite(outer) || !isfinite(dist))
+        return 6;
+    return dist > 12 ? 7 : fmax(1.5, outer - fmax(0, dist));
+}
+// Extra height reserved in sizeThatFits: so bubbles, replies, and bottom-right timestamps fit cleanly.
+static CGFloat ExtraCellHeight(BOOL isFirst, BOOL hideName, BOOL hasText, BOOL bare, BOOL hasReply,
+                               BOOL wrapTime) {
+    CGFloat extra = hasReply ? 32 : 0;
+    if (bare) {
+        if (!isFirst)
+            extra += 4;
+    } else if (!hasText) {
+        if (!isFirst)
+            extra += 6;
+    } else {
+        extra += !isFirst ? 16 : (!hideName ? 10 : 2);
+        if (wrapTime)
+            extra += 14;
+    }
+    return extra;
 }
 // A cell owns its height. Preserve ink and the inter-row gap before reducing insets.
 static BOOL FitBand(CGFloat h, CGFloat y, CGFloat end, CGFloat before, CGFloat after, CGFloat *top,
@@ -238,9 +262,15 @@ static CGRect Ink(UIView *label, UIView *host) {
     id<TKText> layout = [text respondsToSelector:@selector(textLayout)] ? text.textLayout : nil;
     CGRect ink =
         [layout respondsToSelector:@selector(textBoundingRect)] ? layout.textBoundingRect : CGRectNull;
-    if (Sane(ink) && ink.size.width <= r.size.width + 2 && ink.origin.x >= -2) {
-        r.origin.x += MAX(0, ink.origin.x);
-        r.size.width = ceil(ink.size.width);
+    if (Sane(ink) && ink.size.width <= r.size.width + 4 && ink.origin.x >= -4) {
+        CGFloat ox = MAX(0, ink.origin.x);
+        r.origin.x += ox;
+        r.size.width = MIN(r.size.width - ox + 2, ceil(ink.size.width));
+        if (ink.size.height > 0 && ink.size.height <= r.size.height + 4 && ink.origin.y >= -4) {
+            CGFloat oy = MAX(0, ink.origin.y);
+            r.origin.y += oy;
+            r.size.height = ceil(ink.size.height);
+        }
     } else {
         CGSize fit = [label sizeThatFits:CGSizeMake(r.size.width, CGFLOAT_MAX)];
         if (isfinite(fit.width) && fit.width > 0 && fit.height <= r.size.height + 2)
@@ -265,12 +295,122 @@ static void Decorate(TKPaint *p, UIView *v, CGFloat radius, UIColor *tint) {
         v.backgroundColor = tint;
 }
 static void Fade(TKPaint *p, UIView *v) {
+    if (!v || v.alpha == 0)
+        return;
     CGFloat alpha = v.alpha;
     [p.undo addObject:^{
       if (v.alpha == 0)
           v.alpha = alpha;
     }];
     v.alpha = 0;
+}
+static UIBezierPath *CornerPath(CGRect r, CGFloat tl, CGFloat tr, CGFloat bl, CGFloat br) {
+    CGFloat w = r.size.width, h = r.size.height;
+    CGFloat cap = MIN(w, h) * 0.5;
+    tl = MAX(0, MIN(tl, cap));
+    tr = MAX(0, MIN(tr, cap));
+    bl = MAX(0, MIN(bl, cap));
+    br = MAX(0, MIN(br, cap));
+    CGFloat x0 = r.origin.x, y0 = r.origin.y, x1 = x0 + w, y1 = y0 + h;
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(x0 + tl, y0)];
+    [path addLineToPoint:CGPointMake(x1 - tr, y0)];
+    if (tr > 0)
+        [path addArcWithCenter:CGPointMake(x1 - tr, y0 + tr)
+                        radius:tr
+                    startAngle:-M_PI_2
+                      endAngle:0
+                     clockwise:YES];
+    [path addLineToPoint:CGPointMake(x1, y1 - br)];
+    if (br > 0)
+        [path addArcWithCenter:CGPointMake(x1 - br, y1 - br)
+                        radius:br
+                    startAngle:0
+                      endAngle:M_PI_2
+                     clockwise:YES];
+    [path addLineToPoint:CGPointMake(x0 + bl, y1)];
+    if (bl > 0)
+        [path addArcWithCenter:CGPointMake(x0 + bl, y1 - bl)
+                        radius:bl
+                    startAngle:M_PI_2
+                      endAngle:M_PI
+                     clockwise:YES];
+    [path addLineToPoint:CGPointMake(x0, y0 + tl)];
+    if (tl > 0)
+        [path addArcWithCenter:CGPointMake(x0 + tl, y0 + tl)
+                        radius:tl
+                    startAngle:M_PI
+                      endAngle:-M_PI_2
+                     clockwise:YES];
+    [path closePath];
+    return path;
+}
+static void AddSublayer(TKPaint *p, CALayer *parent, CALayer *layer, BOOL back) {
+    if (!parent || !layer)
+        return;
+    if (back)
+        [parent insertSublayer:layer atIndex:0];
+    else
+        [parent addSublayer:layer];
+    [p.undo addObject:^{
+      [layer removeFromSuperlayer];
+    }];
+}
+static void ClearInnerRadius(TKPaint *p, UIView *v, NSInteger depth) {
+    if (!v || depth > 3)
+        return;
+    CALayer *l = v.layer;
+    if (l.cornerRadius > 0) {
+        CGFloat oldR = l.cornerRadius;
+        [p.undo addObject:^{
+          l.cornerRadius = oldR;
+        }];
+        l.cornerRadius = 0;
+    }
+    for (UIView *child in v.subviews)
+        ClearInnerRadius(p, child, depth + 1);
+}
+static void MaskView(TKPaint *p, UIView *v, CGRect localBounds, CGFloat tl, CGFloat tr, CGFloat bl,
+                     CGFloat br) {
+    if (!v || !Sane(localBounds))
+        return;
+    CALayer *l = v.layer;
+    CALayer *oldMask = l.mask;
+    CGFloat oldRadius = l.cornerRadius;
+    BOOL oldClips = l.masksToBounds;
+    [p.undo addObject:^{
+      l.mask = oldMask;
+      l.cornerRadius = oldRadius;
+      l.masksToBounds = oldClips;
+    }];
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.path = CornerPath(localBounds, tl, tr, bl, br).CGPath;
+    l.cornerRadius = 0;
+    l.masksToBounds = YES;
+    l.mask = mask;
+}
+static CGSize MeasureText(NSString *str, UIFont *font, CGFloat maxW) {
+    if (!str.length || !font)
+        return CGSizeZero;
+    CGRect r = [str boundingRectWithSize:CGSizeMake(maxW, CGFLOAT_MAX)
+                                 options:NSStringDrawingUsesLineFragmentOrigin
+                              attributes:@{NSFontAttributeName : font}
+                                 context:nil];
+    return CGSizeMake(ceil(r.size.width), ceil(r.size.height));
+}
+static CATextLayer *MakeTextLayer(NSString *str, UIFont *font, UIColor *color, CGRect frame, CGFloat scale,
+                                  BOOL truncate) {
+    CATextLayer *tl = [CATextLayer layer];
+    tl.contentsScale = scale;
+    tl.wrapped = NO;
+    tl.truncationMode = truncate ? kCATruncationEnd : kCATruncationNone;
+    tl.alignmentMode = kCAAlignmentLeft;
+    tl.font = (__bridge CFTypeRef)font;
+    tl.fontSize = font.pointSize;
+    tl.foregroundColor = color.CGColor;
+    tl.string = str;
+    tl.frame = frame;
+    return tl;
 }
 // Use a single translation per subtree. UIKit then applies the same mapping to touches.
 static void Move(TKPaint *p, UIView *v, CGFloat dx, CGFloat dy) {
@@ -284,9 +424,10 @@ static void Move(TKPaint *p, UIView *v, CGFloat dx, CGFloat dy) {
     }];
     v.transform = t;
 }
-static void Shift(TKPaint *p, UIView *root, NSSet<UIView *> *parts, UIView *fixed, CGFloat dx, CGFloat dy) {
+static void Shift(TKPaint *p, UIView *root, NSSet<UIView *> *parts, NSSet<UIView *> *exclude, CGFloat dx,
+                  CGFloat dy) {
     for (UIView *v in root.subviews) {
-        if (v == fixed)
+        if ([exclude containsObject:v])
             continue;
         BOOL used = NO;
         for (UIView *part in parts)
@@ -296,8 +437,14 @@ static void Shift(TKPaint *p, UIView *root, NSSet<UIView *> *parts, UIView *fixe
             }
         if (!used)
             continue;
-        if (fixed && [fixed isDescendantOfView:v])
-            Shift(p, v, parts, fixed, dx, dy);
+        BOOL blocks = NO;
+        for (UIView *ex in exclude)
+            if ([ex isDescendantOfView:v]) {
+                blocks = YES;
+                break;
+            }
+        if (blocks)
+            Shift(p, v, parts, exclude, dx, dy);
         else
             Move(p, v, dx, dy);
     }
@@ -327,51 +474,131 @@ static void Scan(UIView *v, NSDictionary *roles, NSMutableDictionary *parts, NSI
     for (UIView *child in v.subviews)
         Scan(child, roles, parts, depth + 1, stop);
 }
+static void DrawQuote(TKPaint *p, UIView *host, CGRect rect, NSString *author, NSString *preview,
+                      BOOL out, BOOL light, CGFloat scale, BOOL standalone) {
+    if (!Sane(rect) || rect.size.width < 24 || rect.size.height < 20)
+        return;
+    CALayer *bg = [CALayer layer];
+    bg.frame = rect;
+    bg.cornerRadius = standalone ? 10 : 8;
+    bg.cornerCurve = kCACornerCurveContinuous;
+    if (standalone) {
+        bg.backgroundColor = light ? [UIColor colorWithRed:0.94 green:0.95 blue:0.97 alpha:0.92].CGColor
+                                   : [UIColor colorWithRed:0.10 green:0.12 blue:0.15 alpha:0.88].CGColor;
+    } else if (out) {
+        bg.backgroundColor = light ? [UIColor colorWithRed:0.10 green:0.42 blue:0.18 alpha:0.10].CGColor
+                                   : [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    } else {
+        bg.backgroundColor = light ? [UIColor colorWithWhite:0 alpha:0.06].CGColor
+                                   : [UIColor colorWithWhite:1 alpha:0.09].CGColor;
+    }
+    AddSublayer(p, host.layer, bg, NO);
+
+    UIColor *accent = (out && !standalone && !light)
+                          ? [UIColor colorWithWhite:1 alpha:0.92]
+                          : RGB(light ? 0x1D7AD8 : 0x6BB6FF);
+    CALayer *stripe = [CALayer layer];
+    stripe.frame = CGRectMake(rect.origin.x + 5, rect.origin.y + 5, 2.5, rect.size.height - 10);
+    stripe.cornerRadius = 1.25;
+    stripe.backgroundColor = accent.CGColor;
+    AddSublayer(p, host.layer, stripe, NO);
+
+    CGFloat textX = rect.origin.x + 12;
+    CGFloat textW = MAX(10, rect.size.width - 18);
+    UIFont *authorFont = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    UIFont *bodyFont = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    UIColor *bodyColor = (out && !standalone && !light)
+                             ? [UIColor colorWithWhite:1 alpha:0.84]
+                             : (light ? RGB(0x2D3138) : [UIColor colorWithWhite:1 alpha:0.78]);
+    CATextLayer *aLayer = MakeTextLayer(author, authorFont, accent,
+                                        CGRectMake(textX, rect.origin.y + 4, textW, 14), scale, YES);
+    CATextLayer *bLayer = MakeTextLayer(preview, bodyFont, bodyColor,
+                                        CGRectMake(textX, rect.origin.y + 18, textW, 14), scale, YES);
+    AddSublayer(p, host.layer, aLayer, NO);
+    AddSublayer(p, host.layer, bLayer, NO);
+}
+static void DrawTimePill(TKPaint *p, UIView *host, NSString *timeStr, CGFloat rightX, CGFloat bottomY,
+                         CGFloat scale, CGFloat alphaBg) {
+    if (!timeStr.length)
+        return;
+    UIFont *tf = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    CGSize ts = MeasureText(timeStr, tf, 80);
+    CGFloat pw = ts.width + 10, ph = 18;
+    CGRect pr = CGRectMake(rightX - pw, bottomY - ph, pw, ph);
+    if (!Sane(pr))
+        return;
+    CALayer *pill = [CALayer layer];
+    pill.frame = pr;
+    pill.cornerRadius = ph * 0.5;
+    pill.backgroundColor = [UIColor colorWithWhite:0 alpha:alphaBg].CGColor;
+    AddSublayer(p, host.layer, pill, NO);
+    CATextLayer *tl = MakeTextLayer(
+        timeStr, tf, [UIColor colorWithWhite:1 alpha:0.95],
+        CGRectMake(pr.origin.x + 5, pr.origin.y + (ph - ts.height) * 0.5 - 0.5, ts.width + 1, ts.height),
+        scale, NO);
+    AddSublayer(p, host.layer, tl, NO);
+}
 static void LayoutRow(UITableViewCell<TKPresentation> *cell, TKPaint *p, NSDictionary *model, BOOL out,
                       BOOL compact, UIView *portrait) {
     UIView *host = cell.contentView;
     CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
+    if (!ValidBubble(w, h, 0, w))
+        return;
+    CGFloat scale = host.traitCollection.displayScale > 0 ? host.traitCollection.displayScale : 3.0;
+    BOOL light = [theme[@"light"] boolValue];
+    BOOL reserve = !compact;
+    CGFloat minX = reserve ? 54 : 10;
+    CGFloat maxRowW = w - minX - 10;
+    if (maxRowW < 80)
+        return;
+
     UIView *label = cell.contentLabel;
     UIView *name = [cell respondsToSelector:@selector(usernameContainer)] ? cell.usernameContainer : nil;
-    BOOL reserve = !compact;
-    CGRect text = Ink(label, host), title = FrameIn(name, host);
+    UIView *topTime = [cell respondsToSelector:@selector(timestampLabel)] ? cell.timestampLabel : nil;
+    if (Visible(topTime) && topTime != host && ![label isDescendantOfView:topTime])
+        Fade(p, topTime);
+
     BOOL hideName = [model[@"tkDirect"] boolValue] || out;
+    if (hideName && Visible(name) && name != host && ![label isDescendantOfView:name])
+        Fade(p, name);
+
+    CGRect text = Ink(label, host), title = hideName ? CGRectNull : FrameIn(name, host);
     NSMutableDictionary *roles = [NSMutableDictionary dictionary];
     Scan(host, theme[@"roles"], roles, 0, label);
-    NSMutableSet<UIView *> *parts = [NSMutableSet set];
-    CGRect content = CGRectNull, attachment = CGRectNull, reactions = CGRectNull, quotation = CGRectNull;
-    if (Sane(text) && ![model[@"tkNoText"] isEqual:@YES]) {
-        [parts addObject:label];
+
+    UIView *replyView = [roles[@"reply"] firstObject];
+    CGRect replyOrig = replyView ? FrameIn(replyView, host) : CGRectNull;
+    BOOL hasReply = replyView != nil && Sane(replyOrig);
+
+    NSMutableSet<UIView *> *bodyParts = [NSMutableSet set];
+    NSMutableSet<UIView *> *mediaParts = [NSMutableSet set];
+    NSMutableSet<UIView *> *reactParts = [NSMutableSet set];
+    CGRect content = CGRectNull, attachment = CGRectNull, reactions = CGRectNull;
+
+    BOOL noText = [model[@"tkNoText"] isEqual:@YES];
+    if (Sane(text) && !noText) {
+        [bodyParts addObject:label];
         content = text;
     }
     if (!hideName && Sane(title)) {
-        [parts addObject:name];
+        [bodyParts addObject:name];
         CGRect letters = DescendantInk(name, host, 0, NO);
         content = CGRectUnion(content, Sane(letters) ? letters : title);
     }
-    for (UIView *v in roles[@"reply"]) {
-        CGRect r = FrameIn(v, host);
-        if (!Sane(r))
-            continue;
-        [parts addObject:v];
-        quotation = r;
-        CGRect inner = DescendantInk(v, host, 0, NO);
-        if (Sane(inner) && inner.size.width > 45)
-            quotation = CGRectMake(inner.origin.x, r.origin.y, inner.size.width, r.size.height);
-        content = CGRectUnion(content, quotation);
-    }
+
     for (UIView *v in roles[@"reaction"]) {
         CGRect r = FrameIn(v, host);
         if (Sane(r)) {
             reactions = CGRectUnion(reactions, r);
-            [parts addObject:v];
+            [reactParts addObject:v];
+            Decorate(p, v, v.bounds.size.height * 0.5, nil);
         }
     }
     for (UIView *v in roles[@"reactions"]) {
         CGRect r = FrameIn(v, host);
         if (!Sane(r))
             continue;
-        [parts addObject:v];
+        [reactParts addObject:v];
         if (!Sane(reactions)) {
             for (UIView *child in v.subviews) {
                 CGRect f = FrameIn(child, host);
@@ -380,7 +607,7 @@ static void LayoutRow(UITableViewCell<TKPresentation> *cell, TKPaint *p, NSDicti
             }
         }
     }
-    NSArray *extras = [cell respondsToSelector:@selector(accessoryViews)] ? cell.accessoryViews : nil;
+
     for (NSString *kind in @[ @"media", @"sticker" ])
         for (UIView *v in roles[kind]) {
             CGRect r = FrameIn(v, host);
@@ -391,76 +618,315 @@ static void LayoutRow(UITableViewCell<TKPresentation> *cell, TKPaint *p, NSDicti
                 art.size.height > r.size.height * 0.65)
                 r = art;
             attachment = CGRectUnion(attachment, r);
-            [parts addObject:v];
+            [mediaParts addObject:v];
         }
+    NSArray *extras = [cell respondsToSelector:@selector(accessoryViews)] ? cell.accessoryViews : nil;
     if ([extras isKindOfClass:NSArray.class])
         for (id entry in extras) {
             if (![entry isKindOfClass:UIView.class])
                 continue;
             UIView *v = entry;
+            if (replyView && (v == replyView || [v isDescendantOfView:replyView] || [replyView isDescendantOfView:v]))
+                continue;
             CGRect r = FrameIn(v, host);
             if (!Sane(r))
                 continue;
             BOOL included = NO;
-            for (UIView *part in parts)
+            for (UIView *part in mediaParts)
                 if (v == part || [part isDescendantOfView:v] || [v isDescendantOfView:part]) {
                     included = YES;
                     break;
                 }
+            if (!included)
+                for (UIView *part in reactParts)
+                    if (v == part || [part isDescendantOfView:v] || [v isDescendantOfView:part]) {
+                        included = YES;
+                        break;
+                    }
             if (included)
                 continue;
-            [parts addObject:v];
+            [mediaParts addObject:v];
             CGRect inner = DescendantInk(v, host, 0, YES);
             if (Sane(inner) && inner.size.height >= r.size.height * 0.75 && inner.size.width >= 32)
                 r = inner;
             attachment = CGRectUnion(attachment, r);
         }
-    BOOL mediaOnly = Sane(attachment) && !Sane(content);
-    CGRect box = CGRectUnion(content, attachment);
-    if (!Sane(box))
-        return;
-    // Align reaction groups with the image instead of extending its bubble to the cell margin.
-    CGFloat reactionShift = 0;
-    if (Sane(reactions)) {
-        if (mediaOnly && [roles[@"reactions"] count] == 1) {
-            reactionShift = box.origin.x + 4 - reactions.origin.x;
-            reactions.origin.x += reactionShift;
-        }
-        box = CGRectUnion(box, reactions);
-    }
-    CGFloat x = 0, b = 0;
-    if (!FitRow(w, box.size.width, out, reserve, mediaOnly, &x, &b))
-        return;
-    CGFloat pad = mediaOnly ? 2 : 10, dx = x + pad - box.origin.x;
-    CGFloat top, bottom, dy;
-    if (!FitBand(h, box.origin.y, CGRectGetMaxY(box), mediaOnly ? 2 : 6,
-                 mediaOnly && !Sane(reactions) ? 2 : 6, &top, &bottom, &dy))
-        return;
-    if (!ValidBubble(w, h, x, x + b) || !isfinite(dx) || fabs(dx) > w || bottom - top < 10)
-        return;
-    if (hideName && Visible(name) && name != host && ![label isDescendantOfView:name])
-        Fade(p, name);
-    Shift(p, host, parts, reserve ? portrait : nil, dx, dy);
-    if (reactionShift != 0)
-        Move(p, [roles[@"reactions"] firstObject], reactionShift, 0);
-    BOOL light = [theme[@"light"] boolValue];
-    for (UIView *v in roles[@"reaction"])
-        if (Visible(v))
-            Decorate(p, v, v.bounds.size.height / 2, nil);
-    for (UIView *v in roles[@"reply"])
-        if (Visible(v))
-            Decorate(p, v, 7, [UIColor colorWithWhite:light ? 0 : 1 alpha:0.095]);
-    if (Sane(quotation)) {
-        CALayer *stripe = [CALayer layer];
-        stripe.backgroundColor = RGB(light ? 0x3583B7 : 0x9DDAFF).CGColor;
-        stripe.cornerRadius = 1.5;
-        stripe.frame = CGRectMake(MAX(x + 3, quotation.origin.x + dx - 5), quotation.origin.y + dy, 3,
-                                  quotation.size.height);
-        [host.layer addSublayer:stripe];
+
+    NSMutableSet<UIView *> *exclude = [NSMutableSet set];
+    if (reserve && portrait)
+        [exclude addObject:portrait];
+    if (replyView)
+        [exclude addObject:replyView];
+
+    NSString *timeStr = [model[@"tkTime"] isKindOfClass:NSString.class] ? model[@"tkTime"] : nil;
+    UIFont *timeFont = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    CGSize timeSz = MeasureText(timeStr, timeFont, 80);
+
+    NSString *replyAuthor =
+        ([model[@"tkReplyAuthor"] isKindOfClass:NSString.class] && [model[@"tkReplyAuthor"] length])
+            ? model[@"tkReplyAuthor"]
+            : @"Ответ";
+    NSString *replyText =
+        ([model[@"tkReplyText"] isKindOfClass:NSString.class] && [model[@"tkReplyText"] length])
+            ? model[@"tkReplyText"]
+            : @"Сообщение";
+    CGFloat quoteH = 36;
+    CGFloat quoteNaturalW = 0;
+    if (hasReply) {
+        for (UIView *sub in replyView.subviews)
+            Fade(p, sub);
+        UIColor *oldBg = replyView.backgroundColor;
         [p.undo addObject:^{
-          [stripe removeFromSuperlayer];
+          replyView.backgroundColor = oldBg;
         }];
+        replyView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.01];
+        CGSize aSz = MeasureText(replyAuthor, [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold], 320);
+        CGSize bSz = MeasureText(replyText, [UIFont systemFontOfSize:12 weight:UIFontWeightRegular], 320);
+        quoteNaturalW = ceil(fmax(90, fmax(aSz.width, bSz.width) + 20));
     }
+
+    BOOL hasText = Sane(text) && !noText;
+    BOOL bare = [model[@"tkSticker"] isEqual:@YES] || [model[@"tkEmojiOnly"] isEqual:@YES] ||
+                [model[@"tkBareMedia"] isEqual:@YES] ||
+                (Sane(attachment) && !hasText && attachment.size.width < 115 && attachment.size.height < 115);
+
+    // Mode A: Bare stickers, emoji-only messages, WebP, and small images (< 115pt)
+    if (bare) {
+        CGRect bodyBox = CGRectUnion(content, attachment);
+        if (!Sane(bodyBox))
+            return;
+        NSMutableSet<UIView *> *allBody = [bodyParts mutableCopy];
+        [allBody unionSet:mediaParts];
+        CGFloat dx = out ? (w - 10 - CGRectGetMaxX(bodyBox)) : (minX - bodyBox.origin.x);
+        CGFloat targetTop = 2;
+        if (hasReply) {
+            CGFloat qw = fmin(maxRowW - 12, quoteNaturalW);
+            CGFloat qx = out ? (w - 10 - qw) : minX;
+            CGFloat qy = 4;
+            Move(p, replyView, qx - replyOrig.origin.x, qy - replyOrig.origin.y);
+            DrawQuote(p, host, CGRectMake(qx, qy, qw, quoteH), replyAuthor, replyText, out, light, scale,
+                      YES);
+            targetTop = qy + quoteH + 6;
+        }
+        CGFloat dy = hasReply ? (targetTop - bodyBox.origin.y) : 0;
+        if (bodyBox.origin.y + dy + bodyBox.size.height > h - 2)
+            dy = fmax(0, h - 2 - bodyBox.size.height) - bodyBox.origin.y;
+        NSMutableSet<UIView *> *bodyEx = [exclude mutableCopy];
+        [bodyEx unionSet:reactParts];
+        Shift(p, host, allBody, bodyEx, dx, dy);
+        if (Sane(reactions)) {
+            CGFloat rx = out ? (w - 10 - reactions.size.width) : minX;
+            CGFloat ry = CGRectGetMaxY(bodyBox) + dy + 4;
+            if (ry + reactions.size.height > h - 2)
+                ry = h - 2 - reactions.size.height;
+            NSMutableSet<UIView *> *rEx = [exclude mutableCopy];
+            [rEx unionSet:allBody];
+            Shift(p, host, reactParts, rEx, rx - reactions.origin.x, ry - reactions.origin.y);
+            if (timeStr.length) {
+                CGFloat rightX = out ? (w - 10) : fmin(w - 10, rx + reactions.size.width + timeSz.width + 18);
+                DrawTimePill(p, host, timeStr, rightX, ry + reactions.size.height, scale, 0.45);
+            }
+        } else if (timeStr.length) {
+            CGFloat rightX = out ? (w - 10) : fmin(w - 10, bodyBox.origin.x + dx + bodyBox.size.width);
+            DrawTimePill(p, host, timeStr, rightX, CGRectGetMaxY(bodyBox) + dy, scale, 0.45);
+        }
+        return;
+    }
+
+    // Mode B: Media-only PNG / JPEG / GIF / Video (black outline, concentric corners, dark time pill / chin)
+    BOOL mediaOnly = Sane(attachment) && !Sane(content);
+    if (mediaOnly) {
+        CGFloat d = 2.0;
+        CGFloat innerW = ceil(attachment.size.width);
+        if (Sane(reactions))
+            innerW = fmax(innerW, ceil(reactions.size.width) + timeSz.width + 22);
+        CGFloat b = fmin(maxRowW, innerW + 2 * d);
+        CGFloat x = out ? (w - 10 - b) : minX;
+        CGFloat targetTop = 2;
+        if (hasReply) {
+            CGFloat qw = fmin(maxRowW - 12, quoteNaturalW);
+            CGFloat qx = out ? (w - 10 - qw) : minX;
+            CGFloat qy = 4;
+            Move(p, replyView, qx - replyOrig.origin.x, qy - replyOrig.origin.y);
+            DrawQuote(p, host, CGRectMake(qx, qy, qw, quoteH), replyAuthor, replyText, out, light, scale,
+                      YES);
+            targetTop = qy + quoteH + 6;
+        }
+        CGFloat imgTop = targetTop + d;
+        CGFloat dy = imgTop - attachment.origin.y;
+        CGFloat chinH = Sane(reactions) ? (reactions.size.height + 12) : 0;
+        CGFloat imgH = attachment.size.height;
+        if (imgTop + imgH + chinH + d > h - 2) {
+            dy = fmax(targetTop + d, h - 2 - d - chinH - imgH) - attachment.origin.y;
+            imgTop = attachment.origin.y + dy;
+        }
+        CGFloat imgBottom = imgTop + imgH;
+        CGFloat outerTop = imgTop - d;
+        CGFloat outerBottom = Sane(reactions) ? (imgBottom + chinH) : (imgBottom + d);
+        CGRect outerRect = CGRectMake(x, outerTop, b, outerBottom - outerTop);
+        if (!ValidBubble(w, h, x, x + b) || !Sane(outerRect) || outerRect.size.height < 12)
+            return;
+        CGFloat dx = x + d - attachment.origin.x;
+        NSMutableSet<UIView *> *mEx = [exclude mutableCopy];
+        [mEx unionSet:reactParts];
+        Shift(p, host, mediaParts, mEx, dx, dy);
+
+        CGFloat R = 18.0, tail = 2.0;
+        CGFloat tl = R, tr = R, bl = out ? R : tail, br = out ? tail : R;
+        CGFloat innerR = ConcentricRadius(R, d);
+        CGFloat innerTail = ConcentricRadius(tail, d);
+        for (UIView *mv in mediaParts) {
+            ClearInnerRadius(p, mv, 0);
+            CGRect localBox = [host convertRect:CGRectMake(attachment.origin.x + dx, imgTop,
+                                                           attachment.size.width, imgH)
+                                         toView:mv];
+            if (Sane(localBox)) {
+                if (Sane(reactions))
+                    MaskView(p, mv, localBox, innerR, innerR, 6, 6);
+                else
+                    MaskView(p, mv, localBox, innerR, innerR, out ? innerR : innerTail,
+                             out ? innerTail : innerR);
+            }
+        }
+        UIBezierPath *outerPath = CornerPath(outerRect, tl, tr, bl, br);
+        if (Sane(reactions)) {
+            CALayer *chin = [CALayer layer];
+            chin.frame = CGRectMake(x, imgBottom - 6, b, outerBottom - (imgBottom - 6));
+            UIColor *chinColor = out ? (light ? RGB(0xD2F4D3) : RGB(0x2B2240))
+                                     : (light ? RGB(0xFFFFFF) : RGB(0x1E2329));
+            chin.backgroundColor = chinColor.CGColor;
+            CAShapeLayer *chinMask = [CAShapeLayer layer];
+            chinMask.path =
+                CornerPath(CGRectMake(0, outerTop - chin.frame.origin.y, b, outerRect.size.height), tl, tr,
+                           bl, br)
+                    .CGPath;
+            chin.mask = chinMask;
+            AddSublayer(p, host.layer, chin, YES);
+
+            CGFloat rx = x + 8, ry = imgBottom + 6;
+            NSMutableSet<UIView *> *rEx = [exclude mutableCopy];
+            [rEx unionSet:mediaParts];
+            Shift(p, host, reactParts, rEx, rx - reactions.origin.x, ry - reactions.origin.y);
+            if (timeStr.length) {
+                UIColor *tc = out ? (light ? RGB(0x3B7A47) : [UIColor colorWithWhite:1 alpha:0.74])
+                                  : (light ? RGB(0x7A828C) : [UIColor colorWithWhite:1 alpha:0.52]);
+                CATextLayer *tLayer = MakeTextLayer(
+                    timeStr, timeFont, tc,
+                    CGRectMake(x + b - timeSz.width - 10, outerBottom - 6 - timeSz.height, timeSz.width + 1,
+                               timeSz.height),
+                    scale, NO);
+                AddSublayer(p, host.layer, tLayer, NO);
+            }
+        } else if (timeStr.length) {
+            DrawTimePill(p, host, timeStr, x + b - d - 6, imgBottom - 6, scale, 0.56);
+        }
+        CAShapeLayer *stroke = [CAShapeLayer layer];
+        stroke.path = outerPath.CGPath;
+        stroke.fillColor = UIColor.clearColor.CGColor;
+        stroke.strokeColor = [UIColor colorWithRed:0.04 green:0.04 blue:0.06 alpha:0.90].CGColor;
+        stroke.lineWidth = 2.0;
+        AddSublayer(p, host.layer, stroke, NO);
+        return;
+    }
+
+    // Mode C: Text bubble & Text + Media bubble
+    CGRect bodyBox = CGRectUnion(content, attachment);
+    if (!Sane(bodyBox))
+        return;
+    CGFloat maxContentW = fmax(40, maxRowW - 26);
+    CGFloat bodyW = bodyBox.size.width;
+    BOOL inlineTime = timeStr.length > 0 && !Sane(attachment) && !Sane(reactions) &&
+                      ![model[@"tkWrapTime"] isEqual:@YES] && Sane(text) && text.size.height <= 26 &&
+                      (text.size.width + 8 + timeSz.width <= maxContentW);
+    if (inlineTime)
+        bodyW = fmax(bodyW, text.size.width + 8 + timeSz.width);
+    if (Sane(reactions))
+        bodyW = fmax(bodyW, reactions.size.width + (timeStr.length ? timeSz.width + 12 : 0));
+    if (hasReply)
+        bodyW = fmax(bodyW, fmin(maxContentW, quoteNaturalW));
+
+    CGFloat x = 0, b = 0;
+    if (!FitRow(w, bodyW, out, reserve, NO, &x, &b)) {
+        b = fmin(maxRowW, ceil(bodyW) + 26);
+        x = out ? (w - 10 - b) : minX;
+    }
+    BOOL needExtraTimeLine = timeStr.length > 0 && !inlineTime && !Sane(attachment) &&
+                             !(Sane(reactions) && reactions.size.width + timeSz.width + 26 <= b);
+    CGFloat beforePad = hasReply ? (7 + quoteH + 5) : 8;
+    CGFloat afterPad = (needExtraTimeLine ? 22 : 8) + (Sane(reactions) ? (reactions.size.height + 6) : 0);
+    CGFloat top = 0, bottom = 0, dy = 0;
+    if (!FitBand(h, bodyBox.origin.y, CGRectGetMaxY(bodyBox), beforePad, afterPad, &top, &bottom, &dy))
+        return;
+    if (!ValidBubble(w, h, x, x + b) || bottom - top < 12)
+        return;
+
+    CGFloat dx = x + 13 - bodyBox.origin.x;
+    NSMutableSet<UIView *> *allBody = [bodyParts mutableCopy];
+    [allBody unionSet:mediaParts];
+    NSMutableSet<UIView *> *bodyEx = [exclude mutableCopy];
+    [bodyEx unionSet:reactParts];
+    Shift(p, host, allBody, bodyEx, dx, dy);
+
+    if (hasReply) {
+        CGFloat qw = fmax(24, b - 20);
+        CGFloat qx = x + 10;
+        CGFloat qy = top + 7;
+        Move(p, replyView, qx - replyOrig.origin.x, qy - replyOrig.origin.y);
+        DrawQuote(p, host, CGRectMake(qx, qy, qw, quoteH), replyAuthor, replyText, out, light, scale, NO);
+    }
+
+    if (Sane(reactions)) {
+        CGFloat rx = x + 13;
+        CGFloat ry = CGRectGetMaxY(bodyBox) + dy + 6;
+        if (ry + reactions.size.height > bottom - 4)
+            ry = bottom - 4 - reactions.size.height;
+        NSMutableSet<UIView *> *rEx = [exclude mutableCopy];
+        [rEx unionSet:allBody];
+        Shift(p, host, reactParts, rEx, rx - reactions.origin.x, ry - reactions.origin.y);
+    }
+
+    if (Sane(attachment)) {
+        CGFloat md = fmax(3, (attachment.origin.x + dx) - x);
+        CGFloat mBottom = ConcentricRadius(18.0, md);
+        CGFloat mTail = ConcentricRadius(2.0, md);
+        for (UIView *mv in mediaParts) {
+            ClearInnerRadius(p, mv, 0);
+            CGRect localBox = [host convertRect:CGRectMake(attachment.origin.x + dx, attachment.origin.y + dy,
+                                                           attachment.size.width, attachment.size.height)
+                                         toView:mv];
+            if (Sane(localBox)) {
+                if (Sane(reactions))
+                    MaskView(p, mv, localBox, 8, 8, 6, 6);
+                else
+                    MaskView(p, mv, localBox, 8, 8, out ? mBottom : mTail, out ? mTail : mBottom);
+            }
+        }
+        if (timeStr.length) {
+            if (Sane(reactions)) {
+                UIColor *tc = out ? (light ? RGB(0x3B7A47) : [UIColor colorWithWhite:1 alpha:0.74])
+                                  : (light ? RGB(0x7A828C) : [UIColor colorWithWhite:1 alpha:0.52]);
+                AddSublayer(p, host.layer,
+                            MakeTextLayer(timeStr, timeFont, tc,
+                                          CGRectMake(x + b - 11 - timeSz.width, bottom - 6 - timeSz.height,
+                                                     timeSz.width + 1, timeSz.height),
+                                          scale, NO),
+                            NO);
+            } else {
+                DrawTimePill(p, host, timeStr, x + b - 13 - 6, CGRectGetMaxY(attachment) + dy - 6, scale,
+                             0.56);
+            }
+        }
+    } else if (timeStr.length) {
+        UIColor *tc = out ? (light ? RGB(0x3B7A47) : [UIColor colorWithWhite:1 alpha:0.74])
+                          : (light ? RGB(0x7A828C) : [UIColor colorWithWhite:1 alpha:0.52]);
+        AddSublayer(p, host.layer,
+                    MakeTextLayer(timeStr, timeFont, tc,
+                                  CGRectMake(x + b - 11 - timeSz.width, bottom - 6 - timeSz.height,
+                                             timeSz.width + 1, timeSz.height),
+                                  scale, NO),
+                    NO);
+    }
+
     CAGradientLayer *shape = (CAGradientLayer *)p.bubble;
     if (shape.superlayer != host.layer)
         [host.layer insertSublayer:shape atIndex:0];
@@ -469,8 +935,11 @@ static void LayoutRow(UITableViewCell<TKPresentation> *cell, TKPaint *p, NSDicti
     shape.colors =
         @[ (id)[start colorWithAlphaComponent:0.96].CGColor, (id)[end colorWithAlphaComponent:0.95].CGColor ];
     shape.frame = CGRectMake(x, top, b, bottom - top);
-    shape.cornerRadius = MIN(16, (bottom - top) * 0.47);
-    shape.cornerCurve = kCACornerCurveContinuous;
+    shape.cornerRadius = 0;
+    CAShapeLayer *bMask = [CAShapeLayer layer];
+    bMask.path =
+        CornerPath(CGRectMake(0, 0, b, bottom - top), 18.0, 18.0, out ? 18.0 : 2.0, out ? 2.0 : 18.0).CGPath;
+    shape.mask = bMask;
 }
 
 static void PaintRow(UITableViewCell<TKPresentation> *cell) {
@@ -531,8 +1000,21 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
     LayoutRow(cell, p, model, [model[@"tkOutgoing"] boolValue], compact, portrait);
 }
 static void RefreshTables(void) {
-    for (UITableView *t in tables.allObjects)
+    for (UITableView *t in tables.allObjects) {
         ClearTable(t);
+        if (t.window) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            @try {
+                [t beginUpdates];
+                [t endUpdates];
+            } @catch (NSException *error) {
+                /* table mid-update */
+            } @finally {
+                [CATransaction commit];
+            }
+        }
+    }
     for (UITableViewCell *c in rows.allObjects) {
         ClearRow(c);
         [c setNeedsLayout];
@@ -575,6 +1057,40 @@ static BOOL InstallTheme(Class cls) {
     if (!class_addMethod(cls, s, paint, method_getTypeEncoding(m))) {
         imp_removeBlock(paint);
         return NO;
+    }
+    SEL fitSel = @selector(sizeThatFits:);
+    Method fitM = class_getInstanceMethod(cls, fitSel);
+    if (fitM) {
+        CGSize (*baseFit)(id, SEL, CGSize) = (CGSize (*)(id, SEL, CGSize))method_getImplementation(fitM);
+        IMP fitImp = imp_implementationWithBlock(^CGSize(UITableViewCell *cell, CGSize fitSize) {
+          CGSize sz = baseFit(cell, fitSel, fitSize);
+          if (![theme[@"active"] boolValue] || ![theme[@"bubbles"] boolValue] || !isfinite(sz.height) ||
+              sz.height < 4)
+              return sz;
+          @try {
+              NSDictionary *model =
+                  [cell respondsToSelector:@selector(message)] ? ((id<TKPresentation>)cell).message : nil;
+              if (![model isKindOfClass:NSDictionary.class] ||
+                  ![model[@"tkOutgoing"] isKindOfClass:NSNumber.class] ||
+                  [model[@"tkStandalone"] isEqual:@YES] ||
+                  [model[@"isFirstForumPostMessage"] isEqual:@YES])
+                  return sz;
+              BOOL isFirst = [model[@"isFirst"] boolValue];
+              BOOL hideName = [model[@"tkDirect"] isEqual:@YES] || [model[@"tkOutgoing"] boolValue];
+              BOOL hasText = ![model[@"tkNoText"] isEqual:@YES];
+              BOOL bare = [model[@"tkSticker"] isEqual:@YES] || [model[@"tkEmojiOnly"] isEqual:@YES] ||
+                          [model[@"tkBareMedia"] isEqual:@YES];
+              BOOL hasReply = [model[@"tkReplyText"] isKindOfClass:NSString.class] ||
+                              [model[@"referencedMessage"] isKindOfClass:NSDictionary.class];
+              BOOL wrapTime = [model[@"tkWrapTime"] isEqual:@YES];
+              CGFloat extra = ExtraCellHeight(isFirst, hideName, hasText, bare, hasReply, wrapTime);
+              return CGSizeMake(sz.width, ceil(sz.height + extra));
+          } @catch (NSException *error) {
+              return sz;
+          }
+        });
+        if (!class_addMethod(cls, fitSel, fitImp, method_getTypeEncoding(fitM)))
+            imp_removeBlock(fitImp);
     }
     target = cls;
     rows = [NSHashTable weakObjectsHashTable];
