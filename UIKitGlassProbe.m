@@ -71,9 +71,14 @@ static NSString *Probe(void) {
 
 // Generic host contract: a named UITableViewCell subclass with optional presentation hints.
 // No global UIKit hooks. Never reparent a cell's controls or alter its hit testing.
+@protocol TKText <NSObject>
+@property(nonatomic, readonly) id<TKText> textLayout;
+@property(nonatomic, readonly) CGRect textBoundingRect;
+@end
 @protocol TKPresentation <NSObject>
 @property(nonatomic, readonly) NSDictionary *message;
 @property(nonatomic, readonly) UIView *contentLabel;
+@property(nonatomic, readonly) NSArray *accessoryViews;
 @property(nonatomic, readonly) UIView *avatarContainer;
 @property(nonatomic, readonly) UIView *usernameContainer;
 @end
@@ -86,6 +91,7 @@ static NSString *Probe(void) {
 @property(nonatomic, weak) UIView *portrait;
 @property(nonatomic) CGFloat opacity;
 @property(nonatomic, strong) CALayer *bubble;
+@property(nonatomic, strong) NSMutableArray<void (^)(void)> *undo;
 @end
 @implementation TKPaint
 @end
@@ -133,6 +139,9 @@ static void ClearTable(UITableView *table) {
 // Restore only values still owned by this decoration. A reused cell can represent
 // a different author or a different kind of conversation on its next layout.
 static void RestoreDetails(TKPaint *p) {
+    for (void (^restore)(void) in p.undo.reverseObjectEnumerator)
+        restore();
+    [p.undo removeAllObjects];
     if (p.portrait && p.portrait.alpha == 0)
         p.portrait.alpha = p.opacity;
     p.portrait = nil;
@@ -177,9 +186,293 @@ static void PaintTable(UITableView *table) {
     table.backgroundView = v;
 }
 static BOOL ValidBubble(CGFloat width, CGFloat height, CGFloat left, CGFloat right) {
-    return isfinite(width) && isfinite(height) && isfinite(left) && isfinite(right) &&
-           width >= 160 && height >= 12 && left >= 0 && right <= width && right > left;
+    return isfinite(width) && isfinite(height) && isfinite(left) && isfinite(right) && width >= 160 &&
+           height >= 12 && left >= 0 && right <= width && right > left;
 }
+// Fit the painted area to visible ink, not to the width of its reusable cell.
+static BOOL FitRow(CGFloat w, CGFloat ink, BOOL outgoing, BOOL reserve, BOOL media, CGFloat *x,
+                   CGFloat *width) {
+    if (!isfinite(w) || !isfinite(ink) || w < 160 || ink < 1)
+        return 0;
+    CGFloat minX = reserve ? 54 : 10;
+    CGFloat pad = media ? 2 : 10;
+    *width = ceil(ink) + 2 * pad;
+    if (*width > w - minX - 10)
+        return 0;
+    *x = outgoing ? w - 10 - *width : minX;
+    return 1;
+}
+// A cell owns its height. Preserve ink and the inter-row gap before reducing insets.
+static BOOL FitBand(CGFloat h, CGFloat y, CGFloat end, CGFloat before, CGFloat after, CGFloat *top,
+                    CGFloat *bottom, CGFloat *dy) {
+    if (!isfinite(h) || !isfinite(y) || !isfinite(end) || end <= y || h < 14 || end - y > h || h > 65536)
+        return 0;
+    CGFloat spare = fmax(0, h - 4 - (end - y));
+    CGFloat f = fmin(1, spare / (before + after));
+    CGFloat a = before * f, b = after * f;
+    *dy = fmax(2 + a - y, fmin(0, h - 2 - b - end));
+    if (end - y > h - 4)
+        *dy = 0;
+    *top = fmax(2, y + *dy - a);
+    *bottom = fmin(h - 2, end + *dy + b);
+    return isfinite(*dy) && fabs(*dy) < h && *bottom - *top >= 10;
+}
+static BOOL Sane(CGRect r) {
+    return !CGRectIsEmpty(r) && isfinite(r.origin.x) && isfinite(r.origin.y) && isfinite(r.size.width) &&
+           isfinite(r.size.height) && r.size.width < 8192 && r.size.height < 65536;
+}
+static CGRect FrameIn(UIView *v, UIView *host) {
+    if (!Visible(v) || ![v isDescendantOfView:host])
+        return CGRectNull;
+    for (UIView *a = v.superview; a && a != host; a = a.superview)
+        if (a.hidden || a.alpha < 0.01)
+            return CGRectNull;
+    CGRect r = [v convertRect:v.bounds toView:host];
+    return Sane(r) ? r : CGRectNull;
+}
+static CGRect Ink(UIView *label, UIView *host) {
+    CGRect r = FrameIn(label, host);
+    if (!Sane(r))
+        return CGRectNull;
+    id<TKText> text = (id)label;
+    id<TKText> layout = [text respondsToSelector:@selector(textLayout)] ? text.textLayout : nil;
+    CGRect ink =
+        [layout respondsToSelector:@selector(textBoundingRect)] ? layout.textBoundingRect : CGRectNull;
+    if (Sane(ink) && ink.size.width <= r.size.width + 2 && ink.origin.x >= -2) {
+        r.origin.x += MAX(0, ink.origin.x);
+        r.size.width = ceil(ink.size.width);
+    } else {
+        CGSize fit = [label sizeThatFits:CGSizeMake(r.size.width, CGFLOAT_MAX)];
+        if (isfinite(fit.width) && fit.width > 0 && fit.height <= r.size.height + 2)
+            r.size.width = MIN(r.size.width, ceil(fit.width));
+    }
+    return r;
+}
+static void Decorate(TKPaint *p, UIView *v, CGFloat radius, UIColor *tint) {
+    CALayer *l = v.layer;
+    CGFloat old = l.cornerRadius;
+    BOOL mask = l.masksToBounds;
+    UIColor *bg = v.backgroundColor;
+    [p.undo addObject:^{
+      l.cornerRadius = old;
+      l.masksToBounds = mask;
+      if (tint)
+          v.backgroundColor = bg;
+    }];
+    l.cornerRadius = radius;
+    l.masksToBounds = YES;
+    if (tint)
+        v.backgroundColor = tint;
+}
+static void Fade(TKPaint *p, UIView *v) {
+    CGFloat alpha = v.alpha;
+    [p.undo addObject:^{
+      if (v.alpha == 0)
+          v.alpha = alpha;
+    }];
+    v.alpha = 0;
+}
+// Use a single translation per subtree. UIKit then applies the same mapping to touches.
+static void Move(TKPaint *p, UIView *v, CGFloat dx, CGFloat dy) {
+    if (!v || !isfinite(dx) || !isfinite(dy) || (fabs(dx) < 0.25 && fabs(dy) < 0.25) || fabs(dx) > 4096 ||
+        fabs(dy) > 4096 || !CGAffineTransformIsIdentity(v.transform))
+        return;
+    CGAffineTransform t = CGAffineTransformMakeTranslation(dx, dy);
+    [p.undo addObject:^{
+      if (CGAffineTransformEqualToTransform(v.transform, t))
+          v.transform = CGAffineTransformIdentity;
+    }];
+    v.transform = t;
+}
+static void Shift(TKPaint *p, UIView *root, NSSet<UIView *> *parts, UIView *fixed, CGFloat dx, CGFloat dy) {
+    for (UIView *v in root.subviews) {
+        if (v == fixed)
+            continue;
+        BOOL used = NO;
+        for (UIView *part in parts)
+            if (part == v || [part isDescendantOfView:v]) {
+                used = YES;
+                break;
+            }
+        if (!used)
+            continue;
+        if (fixed && [fixed isDescendantOfView:v])
+            Shift(p, v, parts, fixed, dx, dy);
+        else
+            Move(p, v, dx, dy);
+    }
+}
+static CGRect DescendantInk(UIView *v, UIView *host, NSInteger depth, BOOL images) {
+    CGRect frame = FrameIn(v, host);
+    if (!Sane(frame) || depth > 7)
+        return CGRectNull;
+    if ([v isKindOfClass:UIImageView.class] || (!images && [v isKindOfClass:UILabel.class]))
+        return [v isKindOfClass:UILabel.class] ? Ink(v, host) : frame;
+    CGRect box = CGRectNull;
+    for (UIView *child in v.subviews)
+        box = CGRectUnion(box, DescendantInk(child, host, depth + 1, images));
+    return box;
+}
+static void Scan(UIView *v, NSDictionary *roles, NSMutableDictionary *parts, NSInteger depth, UIView *stop) {
+    if (depth > 11 || v == stop || v.hidden || v.alpha <= 0.01)
+        return;
+    NSString *role = roles[NSStringFromClass(v.class)];
+    if (role) {
+        if (!parts[role])
+            parts[role] = [NSMutableArray array];
+        [parts[role] addObject:v];
+        if (![role isEqual:@"reactions"])
+            return;
+    }
+    for (UIView *child in v.subviews)
+        Scan(child, roles, parts, depth + 1, stop);
+}
+static void LayoutRow(UITableViewCell<TKPresentation> *cell, TKPaint *p, NSDictionary *model, BOOL out,
+                      BOOL compact, UIView *portrait) {
+    UIView *host = cell.contentView;
+    CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
+    UIView *label = cell.contentLabel;
+    UIView *name = [cell respondsToSelector:@selector(usernameContainer)] ? cell.usernameContainer : nil;
+    BOOL reserve = !compact;
+    CGRect text = Ink(label, host), title = FrameIn(name, host);
+    BOOL hideName = [model[@"tkDirect"] boolValue] || out;
+    NSMutableDictionary *roles = [NSMutableDictionary dictionary];
+    Scan(host, theme[@"roles"], roles, 0, label);
+    NSMutableSet<UIView *> *parts = [NSMutableSet set];
+    CGRect content = CGRectNull, attachment = CGRectNull, reactions = CGRectNull, quotation = CGRectNull;
+    if (Sane(text) && ![model[@"tkNoText"] isEqual:@YES]) {
+        [parts addObject:label];
+        content = text;
+    }
+    if (!hideName && Sane(title)) {
+        [parts addObject:name];
+        CGRect letters = DescendantInk(name, host, 0, NO);
+        content = CGRectUnion(content, Sane(letters) ? letters : title);
+    }
+    for (UIView *v in roles[@"reply"]) {
+        CGRect r = FrameIn(v, host);
+        if (!Sane(r))
+            continue;
+        [parts addObject:v];
+        quotation = r;
+        CGRect inner = DescendantInk(v, host, 0, NO);
+        if (Sane(inner) && inner.size.width > 45)
+            quotation = CGRectMake(inner.origin.x, r.origin.y, inner.size.width, r.size.height);
+        content = CGRectUnion(content, quotation);
+    }
+    for (UIView *v in roles[@"reaction"]) {
+        CGRect r = FrameIn(v, host);
+        if (Sane(r)) {
+            reactions = CGRectUnion(reactions, r);
+            [parts addObject:v];
+        }
+    }
+    for (UIView *v in roles[@"reactions"]) {
+        CGRect r = FrameIn(v, host);
+        if (!Sane(r))
+            continue;
+        [parts addObject:v];
+        if (!Sane(reactions)) {
+            for (UIView *child in v.subviews) {
+                CGRect f = FrameIn(child, host);
+                if (Sane(f))
+                    reactions = CGRectUnion(reactions, f);
+            }
+        }
+    }
+    NSArray *extras = [cell respondsToSelector:@selector(accessoryViews)] ? cell.accessoryViews : nil;
+    for (NSString *kind in @[ @"media", @"sticker" ])
+        for (UIView *v in roles[kind]) {
+            CGRect r = FrameIn(v, host);
+            if (!Sane(r))
+                continue;
+            CGRect art = DescendantInk(v, host, 0, YES);
+            if (Sane(art) && art.size.width >= 32 && art.size.height >= 32 &&
+                art.size.height > r.size.height * 0.65)
+                r = art;
+            attachment = CGRectUnion(attachment, r);
+            [parts addObject:v];
+        }
+    if ([extras isKindOfClass:NSArray.class])
+        for (id entry in extras) {
+            if (![entry isKindOfClass:UIView.class])
+                continue;
+            UIView *v = entry;
+            CGRect r = FrameIn(v, host);
+            if (!Sane(r))
+                continue;
+            BOOL included = NO;
+            for (UIView *part in parts)
+                if (v == part || [part isDescendantOfView:v] || [v isDescendantOfView:part]) {
+                    included = YES;
+                    break;
+                }
+            if (included)
+                continue;
+            [parts addObject:v];
+            CGRect inner = DescendantInk(v, host, 0, YES);
+            if (Sane(inner) && inner.size.height >= r.size.height * 0.75 && inner.size.width >= 32)
+                r = inner;
+            attachment = CGRectUnion(attachment, r);
+        }
+    BOOL mediaOnly = Sane(attachment) && !Sane(content);
+    CGRect box = CGRectUnion(content, attachment);
+    if (!Sane(box))
+        return;
+    // Align reaction groups with the image instead of extending its bubble to the cell margin.
+    CGFloat reactionShift = 0;
+    if (Sane(reactions)) {
+        if (mediaOnly && [roles[@"reactions"] count] == 1) {
+            reactionShift = box.origin.x + 4 - reactions.origin.x;
+            reactions.origin.x += reactionShift;
+        }
+        box = CGRectUnion(box, reactions);
+    }
+    CGFloat x = 0, b = 0;
+    if (!FitRow(w, box.size.width, out, reserve, mediaOnly, &x, &b))
+        return;
+    CGFloat pad = mediaOnly ? 2 : 10, dx = x + pad - box.origin.x;
+    CGFloat top, bottom, dy;
+    if (!FitBand(h, box.origin.y, CGRectGetMaxY(box), mediaOnly ? 2 : 6,
+                 mediaOnly && !Sane(reactions) ? 2 : 6, &top, &bottom, &dy))
+        return;
+    if (!ValidBubble(w, h, x, x + b) || !isfinite(dx) || fabs(dx) > w || bottom - top < 10)
+        return;
+    if (hideName && Visible(name) && name != host && ![label isDescendantOfView:name])
+        Fade(p, name);
+    Shift(p, host, parts, reserve ? portrait : nil, dx, dy);
+    if (reactionShift != 0)
+        Move(p, [roles[@"reactions"] firstObject], reactionShift, 0);
+    BOOL light = [theme[@"light"] boolValue];
+    for (UIView *v in roles[@"reaction"])
+        if (Visible(v))
+            Decorate(p, v, v.bounds.size.height / 2, nil);
+    for (UIView *v in roles[@"reply"])
+        if (Visible(v))
+            Decorate(p, v, 7, [UIColor colorWithWhite:light ? 0 : 1 alpha:0.095]);
+    if (Sane(quotation)) {
+        CALayer *stripe = [CALayer layer];
+        stripe.backgroundColor = RGB(light ? 0x3583B7 : 0x9DDAFF).CGColor;
+        stripe.cornerRadius = 1.5;
+        stripe.frame = CGRectMake(MAX(x + 3, quotation.origin.x + dx - 5), quotation.origin.y + dy, 3,
+                                  quotation.size.height);
+        [host.layer addSublayer:stripe];
+        [p.undo addObject:^{
+          [stripe removeFromSuperlayer];
+        }];
+    }
+    CAGradientLayer *shape = (CAGradientLayer *)p.bubble;
+    if (shape.superlayer != host.layer)
+        [host.layer insertSublayer:shape atIndex:0];
+    UIColor *start = RGB(out ? (light ? 0xDAFAD7 : 0x7252C0) : (light ? 0xFFFFFF : 0x24292F));
+    UIColor *end = RGB(out ? (light ? 0xC5F2D8 : 0xA54FB0) : (light ? 0xF8FBFF : 0x1F282B));
+    shape.colors =
+        @[ (id)[start colorWithAlphaComponent:0.96].CGColor, (id)[end colorWithAlphaComponent:0.95].CGColor ];
+    shape.frame = CGRectMake(x, top, b, bottom - top);
+    shape.cornerRadius = MIN(16, (bottom - top) * 0.47);
+    shape.cornerCurve = kCACornerCurveContinuous;
+}
+
 static void PaintRow(UITableViewCell<TKPresentation> *cell) {
     if (![theme[@"active"] boolValue] || !cell.window || ![cell isKindOfClass:target])
         return;
@@ -200,13 +493,20 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
     if (!table)
         return;
     PaintTable(table);
+    NSDictionary *hint = [cell respondsToSelector:@selector(message)] ? cell.message : nil;
+    if (![hint isKindOfClass:NSDictionary.class] || [hint[@"tkStandalone"] isEqual:@YES] ||
+        [hint[@"isFirstForumPostMessage"] isEqual:@YES]) {
+        ClearRow(cell);
+        return;
+    }
     if (!p) {
         p = [TKPaint new];
         p.base = cell.backgroundColor;
         p.fill = host.backgroundColor;
         // Host layout owns the complete subview list, including on subsequent passes.
         // A delegate-free layer has no UIView frame for that layout to reposition.
-        p.bubble = [CALayer layer];
+        p.bubble = [CAGradientLayer layer];
+        p.undo = [NSMutableArray array];
         objc_setAssociatedObject(cell, &CellKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [rows addObject:cell];
     }
@@ -215,68 +515,20 @@ static void PaintRow(UITableViewCell<TKPresentation> *cell) {
         cell.backgroundColor = UIColor.clearColor;
     if (![host.backgroundColor isEqual:UIColor.clearColor])
         host.backgroundColor = UIColor.clearColor;
-    CALayer *shape = p.bubble;
+    [p.bubble removeFromSuperlayer];
     RestoreDetails(p);
-    NSDictionary *model = [cell respondsToSelector:@selector(message)] ? cell.message : nil;
-    if (![model isKindOfClass:NSDictionary.class])
-        model = nil;
+    NSDictionary *model = hint;
     BOOL direct = [model[@"tkDirect"] isEqual:@YES];
     BOOL compact = direct && ![theme[@"showPortraits"] boolValue];
     UIView *portrait = [cell respondsToSelector:@selector(avatarContainer)] ? cell.avatarContainer : nil;
-    if (compact && portrait && portrait != host && [portrait isDescendantOfView:host] &&
-        portrait.alpha > 0) {
+    if (compact && portrait && portrait != host && [portrait isDescendantOfView:host] && portrait.alpha > 0) {
         p.portrait = portrait;
         p.opacity = portrait.alpha;
         portrait.alpha = 0;
     }
-    if (![theme[@"bubbles"] boolValue]) {
-        [shape removeFromSuperlayer];
+    if (![theme[@"bubbles"] boolValue] || ![model[@"tkOutgoing"] isKindOfClass:NSNumber.class])
         return;
-    }
-    id side = model[@"tkOutgoing"] ?: model[@"isMe"] ?: model[@"isOutgoing"] ?: model[@"isCurrentUser"];
-    BOOL out = [side isKindOfClass:NSNumber.class] && [side boolValue];
-    BOOL light = [theme[@"light"] boolValue];
-    BOOL purple = [theme[@"wall"] isEqual:@"plum"];
-    UIColor *color =
-        RGB(out ? (light ? 0xD4F7C2 : (purple ? 0x694293 : 0x255B81)) : (light ? 0xFFFFFF : 0x222B36));
-    UIView *label = [cell respondsToSelector:@selector(contentLabel)] ? cell.contentLabel : nil;
-    UIView *name = [cell respondsToSelector:@selector(usernameContainer)] ? cell.usernameContainer : nil;
-    CGFloat left = 9, right = w - 10;
-    if (Visible(label) && [label isDescendantOfView:host]) {
-        CGRect text = [label convertRect:label.bounds toView:host];
-        if (CGRectGetMinX(text) > 34 && CGRectGetMinX(text) < w / 3)
-            left = CGRectGetMinX(text) - 9;
-        // Tighten only a simple single-line cell. Rich content keeps its full width.
-        if (!out && !Visible(name) && h < 43 && text.size.height > 10 &&
-            h - text.size.height < 17) {
-            CGSize size = [label sizeThatFits:CGSizeMake(text.size.width, CGFLOAT_MAX)];
-            if (size.width > 4 && size.height <= text.size.height + 2)
-                right = MIN(right, MAX(left + 45, text.origin.x + size.width + 16));
-        }
-    } else if ([cell respondsToSelector:@selector(avatarContainer)] && Visible(cell.avatarContainer)) {
-        left = MAX(9, MIN(w / 5, CGRectGetMaxX([cell.avatarContainer convertRect:cell.avatarContainer.bounds
-                                                                          toView:host]) +
-                                     3));
-    }
-    if (out)
-        right = w - 5;
-    if (!ValidBubble(w, h, left, right)) {
-        ClearRow(cell);
-        return;
-    }
-    [CATransaction begin];
-    @try {
-        [CATransaction setDisableActions:YES];
-        if (shape.superlayer != host.layer)
-            [host.layer insertSublayer:shape atIndex:0];
-        shape.backgroundColor = [color colorWithAlphaComponent:0.97].CGColor;
-        shape.frame = CGRectMake(left, 1, right - left, h - 2);
-        shape.cornerRadius = MIN(16, (h - 2) * 0.44);
-        shape.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
-                              (out ? kCALayerMinXMaxYCorner : kCALayerMaxXMinYCorner);
-    } @finally {
-        [CATransaction commit];
-    }
+    LayoutRow(cell, p, model, [model[@"tkOutgoing"] boolValue], compact, portrait);
 }
 static void RefreshTables(void) {
     for (UITableView *t in tables.allObjects)
@@ -306,11 +558,18 @@ static BOOL InstallTheme(Class cls) {
     Method m = class_getInstanceMethod(cls, s);
     void (*base)(id, SEL) = (void (*)(id, SEL))method_getImplementation(m);
     IMP paint = imp_implementationWithBlock(^(UITableViewCell *cell) {
+      TKPaint *previous = objc_getAssociatedObject(cell, &CellKey);
+      if (previous)
+          RestoreDetails(previous);
       base(cell, s);
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
       @try {
           PaintRow((UITableViewCell<TKPresentation> *)cell);
       } @catch (NSException *error) {
           ClearRow(cell);
+      } @finally {
+          [CATransaction commit];
       }
     });
     if (!class_addMethod(cls, s, paint, method_getTypeEncoding(m))) {
@@ -377,7 +636,7 @@ static TKPhotoPicker *pickerOwner;
 @end
 static void ApplyTableTheme(void) {
     NSString *request = [NSUserDefaults.standardUserDefaults stringForKey:@"UIKitTableTheme"];
-    if (!request || request.length > 512 || [request isEqual:previousTheme])
+    if (!request || request.length > 1024 || [request isEqual:previousTheme])
         return;
     previousTheme = request;
     NSDictionary *value =
